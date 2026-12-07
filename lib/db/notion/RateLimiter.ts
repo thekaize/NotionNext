@@ -1,131 +1,91 @@
-import fs from 'fs'
+import { closeSync, fstatSync, openSync, statSync, unlinkSync } from 'node:fs'
+import { setTimeout as sleep } from 'node:timers/promises'
+import { performance } from 'node:perf_hooks'
 
-interface QueueItem<T> {
-  requestFunc: () => Promise<T>
-  resolve: (value: T) => void
-  reject: (err: unknown) => void
-}
-
-interface NodeError extends Error {
-  code?: string
-}
+const LOCK_WAIT_MS = 25_000
+const REQUEST_MS = 25_000
 
 export class RateLimiter {
-  private queue: QueueItem<unknown>[] = []
-  private inflight = new Set<string>()
-  private isProcessing = false
-  private lastRequestTime = 0
-  private requestCount = 0
-  private windowStart = Date.now()
+  private tail: Promise<unknown> = Promise.resolve()
+  private starts: number[] = []
+  private lastStart = -Infinity
 
   constructor(
     private maxRequestsPerMinute = 200,
     private lockFilePath?: string,
     private minIntervalMs = 300
-  ) { }
+  ) {}
 
-  private async acquireLock() {
-    if (!this.lockFilePath) return
-    // 如果锁文件存在且创建时间过久（比如 >5分钟），认为是陈旧锁，直接删除
-    if (fs.existsSync(this.lockFilePath)) {
-      const stats = fs.statSync(this.lockFilePath)
-      const age = Date.now() - stats.ctimeMs
-      if (age > 30 * 1000) { // 30秒
-        try {
-          fs.unlinkSync(this.lockFilePath)
-          console.warn('[限流] 删除陈旧锁文件:', this.lockFilePath)
-        } catch (err) {
-          console.error('[限流] 删除陈旧锁失败:', err)
-        }
-      }
-    }
+  private async acquire(signal: AbortSignal) {
+    if (!this.lockFilePath) return () => {}
+    const file = this.lockFilePath
     while (true) {
+      signal.throwIfAborted()
       try {
-        fs.writeFileSync(this.lockFilePath, process.pid.toString(), { flag: 'wx' })
-        return
-      } catch (err) {
-        const e = err as NodeError
-        if (e.code === 'EEXIST') await new Promise(res => setTimeout(res, 100))
-        else throw err
+        const fd = openSync(file, 'wx')
+        return () => {
+          try {
+            const acquired = fstatSync(fd)
+            const current = statSync(file)
+            if (acquired.ino === current.ino && acquired.dev === current.dev) unlinkSync(file)
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+              console.warn('[NotionBuild] lock cleanup failed', (error as NodeJS.ErrnoException).code)
+            }
+          } finally {
+            closeSync(fd)
+          }
+        }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+        await sleep(100, undefined, { signal })
       }
     }
   }
 
-  private releaseLock() {
-    if (!this.lockFilePath) return
-    try { if (fs.existsSync(this.lockFilePath)) fs.unlinkSync(this.lockFilePath) }
-    catch (err) { console.error('释放锁失败', err) }
-  }
-
-  public enqueue<T>(key: string, requestFunc: () => Promise<T>): Promise<T> {
-    if (this.inflight.has(key)) {
-      return new Promise<T>((resolve, reject) => {
-        const interval = setInterval(() => {
-          if (!this.inflight.has(key)) {
-            clearInterval(interval)
-            // 用 void 显式标记忽略：递归 enqueue 自身已串接 resolve/reject
-            void this.enqueue(key, requestFunc).then(resolve).catch(reject)
-          }
-        }, 50)
-      })
-    }
-
-    return new Promise<T>((resolve, reject) => {
-      this.queue.push({
-        requestFunc: requestFunc as () => Promise<unknown>,
-        resolve: resolve as (value: unknown) => void,
-        reject
-      })
-      if (!this.isProcessing) {
-        // processQueue 是 async 但这里不 await，需要兜底捕获
-        void this.processQueue()
+  enqueue<T>(method: string, request: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    const queuedAt = performance.now()
+    const deadline = AbortSignal.timeout(LOCK_WAIT_MS)
+    const job = this.tail.then(async () => {
+      let release: (() => void) | undefined
+      try {
+        const now = performance.now()
+        this.starts = this.starts.filter(start => now - start < 60_000)
+        const oldest = this.starts[0]
+        const rateDelay = oldest !== undefined && this.starts.length >= this.maxRequestsPerMinute
+          ? oldest + 60_000 - now : 0
+        await sleep(Math.max(0, this.minIntervalMs - (now - this.lastStart), rateDelay), undefined, { signal: deadline })
+        release = await this.acquire(deadline)
+      } catch (error) {
+        console.warn(`[NotionBuild] queue/lock failed method=${method} ms=${Math.round(performance.now() - queuedAt)}`)
+        throw error
+      }
+      const started = performance.now()
+      this.lastStart = started
+      this.starts.push(started)
+      console.log(`[NotionBuild] start method=${method} queueMs=${Math.round(started - queuedAt)}`)
+      const controller = new AbortController()
+      let timer: ReturnType<typeof setTimeout> | undefined
+      try {
+        const timeout = new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            const error = new Error('Notion operation timed out')
+            controller.abort(error)
+            reject(error)
+          }, REQUEST_MS)
+        })
+        const result = await Promise.race([request(controller.signal), timeout])
+        console.log(`[NotionBuild] done method=${method} ms=${Math.round(performance.now() - started)}`)
+        return result
+      } catch (error) {
+        console.warn(`[NotionBuild] request failed method=${method} ms=${Math.round(performance.now() - started)} status=${(error as { statusCode?: number })?.statusCode ?? '-'} timeout=${controller.signal.aborted}`)
+        throw error
+      } finally {
+        clearTimeout(timer)
+        release?.()
       }
     })
-  }
-
-  private async processQueue() {
-    if (this.queue.length === 0) { this.isProcessing = false; return }
-    this.isProcessing = true
-
-    try {
-      await this.acquireLock()
-      const now = Date.now()
-      const elapsed = now - this.windowStart
-
-      if (elapsed > 60_000) { this.requestCount = 0; this.windowStart = now }
-      if (this.requestCount >= this.maxRequestsPerMinute) {
-        const waitTime = 60_000 - elapsed + 100
-        await new Promise(res => setTimeout(res, waitTime))
-        this.requestCount = 0
-        this.windowStart = Date.now()
-      }
-
-      const waitTime = Math.max(
-        0,
-        this.minIntervalMs - (now - this.lastRequestTime)
-      )
-      if (waitTime > 0) await new Promise(res => setTimeout(res, waitTime))
-
-      const { requestFunc, resolve, reject } = this.queue.shift()!
-      const key = crypto.randomUUID()
-      this.inflight.add(key)
-
-      try {
-        const result: unknown = await requestFunc()
-        this.lastRequestTime = Date.now()
-        this.requestCount++
-        resolve(result)
-      } catch (err) { reject(err) }
-      finally { this.inflight.delete(key) }
-
-    } catch (err) {
-      console.error('限流队列异常', err)
-    } finally {
-      this.releaseLock()
-      // 显式忽略下一轮的返回 Promise
-      setTimeout(() => {
-        void this.processQueue()
-      }, 0)
-    }
+    this.tail = job.catch(() => {})
+    return job
   }
 }
