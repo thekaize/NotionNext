@@ -51,9 +51,9 @@ export class RateLimiter {
       try {
         const now = performance.now()
         this.starts = this.starts.filter(start => now - start < 60_000)
-        const rateDelay = this.starts.length >= this.maxRequestsPerMinute
-          ? this.starts[0] + 60_000 - now : 0
-        if (rateDelay > LOCK_WAIT_MS) throw new Error('Notion rate window exceeds queue deadline')
+        const oldest = this.starts[0]
+        const rateDelay = oldest !== undefined && this.starts.length >= this.maxRequestsPerMinute
+          ? oldest + 60_000 - now : 0
         await sleep(Math.max(0, this.minIntervalMs - (now - this.lastStart), rateDelay), undefined, { signal: deadline })
         release = await this.acquire(deadline)
       } catch (error) {
