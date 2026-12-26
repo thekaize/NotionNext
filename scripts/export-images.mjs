@@ -44,7 +44,8 @@ async function visit(node, links) {
       const key = new URL(src).pathname
       if (!saved.has(key)) saved.set(key, await download(src))
       // The renderer appends &t=<block id> to signed URLs. Keep it in the query.
-      links.set(src, saved.get(key) + '?v=1')
+      // Root-relative paths are remapped to NOTION_HOST during client navigation.
+      links.set(src, 'https://www.thefox.work' + saved.get(key) + '?v=1')
     }
   }
   for (const v of Object.values(node)) if (v && typeof v === 'object') await visit(v, links)
