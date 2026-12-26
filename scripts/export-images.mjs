@@ -43,7 +43,8 @@ async function visit(node, links) {
       if ((block?.value || block)?.type !== 'image' || !/^https:\/\/file\.notion\.com\/f\//.test(src)) continue
       const key = new URL(src).pathname
       if (!saved.has(key)) saved.set(key, await download(src))
-      links.set(src, saved.get(key))
+      // The renderer appends &t=<block id> to signed URLs. Keep it in the query.
+      links.set(src, saved.get(key) + '?v=1')
     }
   }
   for (const v of Object.values(node)) if (v && typeof v === 'object') await visit(v, links)
